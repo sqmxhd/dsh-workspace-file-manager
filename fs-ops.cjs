@@ -3,8 +3,10 @@ const fs = require('node:fs/promises')
 const C = require('node:fs').constants
 const path = require('node:path')
 const {createHash, randomUUID} = require('node:crypto')
+const {Readable} = require('node:stream')
 const TEXT_LIMIT = 1024 * 1024
 const IMAGE_LIMIT = 4 * TEXT_LIMIT
+const UPLOAD_LIMIT = 100 * 1024 * 1024
 const queues = new Map()
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 function fail(message) { throw new Error(message) }
@@ -145,6 +147,37 @@ async function save(target, dir, req) {
   return {path:req.path, version:digest(bytes)}
 }
 
+async function upload(root, {path:folder, name, body, length, signal, beforeCommit}) {
+  relative(folder, true)
+  if (typeof name !== 'string' || !name.trim() || name.includes('/') || /[\x7f\p{Cs}]/u.test(name)) fail('上传文件名无效')
+  relative(name)
+  const rel = relative(folder ? `${folder}/${name}` : name)
+  const tooLarge = () => Object.assign(new Error('单个上传文件不能超过 100 MiB。'), {status:413})
+  if (length !== null && !/^\d+$/.test(length)) fail('上传长度无效')
+  if (Number(length) > UPLOAD_LIMIT) throw tooLarge()
+  signal.throwIfAborted()
+  return withParent(root, rel, async (target, dir) => {
+    if (await exists(target)) throw Object.assign(new Error('目标已存在'), {code:'EEXIST'})
+    const temp = path.join(dir, `.dsh-upload-${randomUUID()}`)
+    const file = await fs.open(temp, 'wx', 0o600)
+    let size = 0
+    try {
+      try {
+        for await (const chunk of body ? Readable.fromWeb(body, {signal}) : []) {
+          size += chunk.byteLength
+          if (size > UPLOAD_LIMIT) throw tooLarge()
+          await file.writeFile(chunk)
+        }
+      } finally { await file.close() }
+      if (length !== null && size !== Number(length)) fail('上传文件不完整')
+      await beforeCommit()
+      // Publish only complete files. A concurrent creator wins without being overwritten.
+      await fs.link(temp, target)
+      return {path:rel, size}
+    } finally { await fs.unlink(temp).catch(err => { if (err.code !== 'ENOENT') throw err }) }
+  })
+}
+
 async function remove(target) {
   if (!(await fs.lstat(target)).isDirectory()) return fs.unlink(target)
   await withDir(target, async dir => {
@@ -197,6 +230,7 @@ async function duplicate(target, dir, rel) {
 
 async function run(root, req) {
   const {op} = req
+  if (op === 'upload') return upload(root, req)
   const browsing = op === 'list' || op === 'search'
   const rel = relative(req.path ?? (browsing ? '' : undefined), browsing)
   if (browsing) {

@@ -1,8 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, readdir, readFile, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, dirname, basename } from 'node:path'
+import { join, dirname, basename, sep } from 'node:path'
 import { apply } from '../index.js'
 
 test('owner route and agent tool share workspace state and respect stale views', async (t) => {
@@ -28,12 +28,18 @@ test('owner route and agent tool share workspace state and respect stale views',
   }))
   const list = await post({op: 'list', path: ''})
   assert.equal(list.status, 200)
+  const listing = await list.json()
+  assert.equal(listing.root, root)
+  assert.equal(listing.separator, sep)
   const key = list.headers.get('X-Workspace-Key')
   assert.ok(key)
   const hidden = { op: 'create', path: '.private.md', text: '' }
   assert.equal((await post(hidden, key)).status, 200)
   const query = { op: 'search', path: '', query: 'private' }
-  assert.deepEqual((await (await post(query, key)).json()).entries, [])
+  const search = await (await post(query, key)).json()
+  assert.equal(search.root, root)
+  assert.equal(search.separator, sep)
+  assert.deepEqual(search.entries, [])
   assert.equal((await (await post({...query, showHidden: true}, key)).json()).entries[0].name, hidden.path)
   const create = {op: 'create', path: '文档.md', text: 'A\r\nB'}
   assert.equal((await post(create)).status, 409)
@@ -45,6 +51,71 @@ test('owner route and agent tool share workspace state and respect stale views',
   assert.equal((await post(write, key)).status, 200)
   assert.notEqual((await post({...write, text: 'stale'}, key)).status, 200)
   await tool.execute({op: 'mkdir', path: 'docs'}, {agent})
+  const upload = (name, body, path = 'docs', headers = {}, signal) => route.fetch(new Request('http://localhost' + route.path, {
+    method: 'POST', body, duplex: 'half', signal, headers: {
+      'Content-Type': 'application/octet-stream', 'X-Workspace-Key': key,
+      'X-Upload-Meta': encodeURIComponent(JSON.stringify({sessionId: agent.id, path, name})), ...headers
+    }
+  }))
+  await t.test('raw HTTP uploads preserve bytes and never overwrite existing files', async () => {
+    assert.ok(!tool.parameters.properties.op.enum.includes('upload'))
+    assert.equal((await post({op:'upload', path:'docs', name:'fake'}, key)).status, 415)
+    const name = '测试 #100%.bin'
+    const bytes = Buffer.from([0, 255, 1, 2, 3])
+    const response = await upload(name, new File([bytes], name))
+    assert.equal(response.status, 200)
+    assert.deepEqual(await response.json(), {path:`docs/${name}`, size:bytes.length})
+    const duplicate = await upload(name, 'changed')
+    assert.equal(duplicate.status, 409)
+    assert.equal((await duplicate.json()).code, 'EEXIST')
+    assert.deepEqual(await readFile(join(root, 'docs', name)), bytes)
+    assert.equal((await upload('empty', new File([], 'empty'), '')).status, 200)
+    assert.equal((await readFile(join(root, 'empty'))).length, 0)
+    await tool.execute({op:'delete', path:`docs/${name}`}, {agent})
+  })
+  await t.test('uploads enforce workspace, permissions, and a single safe filename', async () => {
+    mode = 'read-only'
+    assert.equal((await upload('blocked', 'x')).status, 403)
+    mode = 'workspace-write'
+    assert.equal((await upload('blocked', 'x', '', {'X-Workspace-Key':''})).status, 409)
+    assert.equal((await upload('blocked', 'x', '', {'X-Upload-Meta':'%xy'})).status, 400)
+    for (const name of ['..', '.', '', '  ', 'a/b', 'a\\b', 'a\0', 'a\n', null]) {
+      assert.equal((await upload(name, 'x')).status, 400)
+    }
+    assert.equal((await upload('blocked', 'x', '..')).status, 400)
+    if (process.platform !== 'win32') {
+      await symlink('docs', join(root, 'linked'))
+      assert.equal((await upload('blocked', 'x', 'linked')).status, 400)
+      assert.equal((await upload('linked', 'x', '')).status, 409)
+    }
+    mode = 'danger-full-access'
+    assert.deepEqual(await readdir(join(root, 'docs')), [])
+  })
+  await t.test('workspace and permissions are rechecked before publishing uploads', async () => {
+    const stream = change => new ReadableStream({pull(c) {
+      c.enqueue(new Uint8Array([1, 2]))
+      change()
+      c.close()
+    }}, {highWaterMark:0})
+    assert.equal((await upload('old', stream(() => { cwd = join(root, 'docs') }))).status, 409)
+    cwd = root
+    assert.equal((await upload('locked', stream(() => { mode = 'read-only' }))).status, 403)
+    mode = 'danger-full-access'
+    assert.deepEqual(await readdir(join(root, 'docs')), [])
+  })
+  await t.test('stream limits and interrupted uploads leave no temporary files', async () => {
+    const limit = 100 * 1024 * 1024
+    assert.equal((await upload('big', 'x', 'docs', {'Content-Length':String(limit + 1)})).status, 413)
+    assert.equal((await upload('short', 'x', 'docs', {'Content-Length':'20'})).status, 400)
+    const chunk = new Uint8Array(1024 * 1024)
+    let remaining = 101
+    const large = new ReadableStream({pull(c) { if (remaining-- > 0) c.enqueue(chunk); else c.close() }})
+    assert.equal((await upload('big', large)).status, 413)
+    const abort = new AbortController()
+    const interrupted = new ReadableStream({pull(c) { c.enqueue(chunk); setImmediate(() => abort.abort()) }}, {highWaterMark:0})
+    assert.notEqual((await upload('partial', interrupted, 'docs', {}, abort.signal)).status, 200)
+    assert.deepEqual(await readdir(join(root, 'docs')), [])
+  })
   const move = {op: 'move', path: create.path, to: 'docs/文档.md'}
   assert.equal((await post(move, key)).status, 200)
   assert.equal((await tool.execute({op: 'search', path: '', query: '文档'}, {agent})).entries[0].path, move.to)
@@ -53,6 +124,7 @@ test('owner route and agent tool share workspace state and respect stale views',
   assert.equal((await post({op: 'delete', path: 'docs'}, key)).status, 403)
   mode = 'danger-full-access'
   cwd = join(root, 'docs')
+  assert.equal((await upload('stale', 'x', '')).status, 409)
   assert.equal((await post({op: 'delete', path: create.path}, key)).status, 409)
   const {entries} = await (await post({op: 'list', path: ''})).json()
   assert.equal(entries[0].name, create.path)

@@ -18,7 +18,31 @@ window.__ModuleLoader__.load({
     }
     function fileSize(n){return n<1024?`${n} B`:n<1048576?`${(n/1024).toFixed(1)} KB`:`${(n/1048576).toFixed(1)} MB`;}
     const panelLabels={wordWrap:['自动换行','Word wrap'],parentFolder:['返回上一级','Go to parent folder'],moveHere:['松开以移入','Release to move into folder'],actions:['文件操作','File actions'],tab:['文件','Files'],showHidden:['显示隐藏文件','Show hidden files'],reconnect:['重新打开工作区','Reopen workspace']};
+    Object.assign(panelLabels,{
+      upload:['上传','Upload'],uploading:['正在上传','Uploading'],uploaded:['已上传','Uploaded'],interrupted:['上传中断，未尝试','Interrupted, not started'],
+      skipped:['重名跳过','Skipped existing'],tooLarge:['文件超过 100 MiB','File exceeds 100 MiB'],failedUploads:['上传失败','Failed uploads'],
+      copyPath:['复制路径','Copy path'],copyCurrent:['复制当前路径','Copy current path'],
+      copied:['路径已复制','Path copied'],manualCopy:['请手动复制路径','Copy the path manually']
+    });
+    paths.copyPath='M15 6V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h1 M11 9h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2Z';
+    paths.check='M4 12l5 5L20 6';
+    function absolutePath({root,separator},relative){
+      if(!relative)return root;
+      return root+(root.endsWith(separator)?'':separator)+relative.split('/').join(separator);
+    }
+    async function writeClipboard(value){
+      try {await navigator.clipboard.writeText(value);return true;} catch {}
+      // Plain HTTP on a LAN often lacks the async Clipboard API.
+      const field=document.createElement('textarea');
+      field.value=value;field.readOnly=true;field.style.cssText='position:fixed;left:0;top:0;opacity:0';
+      const previous=document.activeElement;
+      document.body.append(field);
+      try{field.select();return document.execCommand('copy');}
+      catch{return false;}
+      finally{field.remove();previous?.focus();}
+    }
     const css=`
+.wfm .pathbar>.square{flex:none;margin-inline:4px 12px}.wfm footer{overflow-wrap:anywhere}
 .wfm-entry,.wfm button{border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;border-radius:7px;display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:6px 9px;min-height:32px}
 .wfm-entry{width:32px;color:var(--dsw-alias-label-secondary)}.wfm-entry:hover,.wfm button:not(:disabled):hover,.wfm .row:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .wfm :focus-visible,.wfm-entry:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:-2px}.wfm,.wfm *{box-sizing:border-box}
@@ -225,22 +249,28 @@ window.__ModuleLoader__.load({
       const [busy,setBusy]=useState(false),[error,setError]=useState(''),[note,setNote]=useState('');
       const [selected,select]=useState(memory.selected??null),[clip,setClip]=useState(memory.clip??null),[grid,setGrid]=useState(memory.grid??false),[drop,setDrop]=useState(null);
       const [ghost,setGhost]=useState(null);
-      const skipClick=useRef(false);
+      const skipClick=useRef(false),picker=useRef(null),copyTimer=useRef(null);
+      const [location,setLocation]=useState(null),[copied,setCopied]=useState(false),[progress,setProgress]=useState('');
       const [menu,setMenu]=useState(null),[form,setForm]=useState(null),[name,setName]=useState('');
       const [wordWrap,setWordWrap]=useState(memory.wordWrap??true);
       const [doc,setDoc]=useState(memory.doc??null),[text,setText]=useState(memory.text??''),[fit,setFit]=useState(memory.fit??true);
       // The shell unmounts inactive view slots. Keep only the live Session binding's state.
       React.useLayoutEffect(()=>{Object.assign(memory,{workspace:workspace.current,dir,query,term,entries,ready,limited,readOnly,showHidden,needsReconnect,selected,clip,grid,doc,text,fit,wordWrap});});
       const dirty=doc?.kind==='text'&&text!==doc.text;
-      async function rpc(request){
+      async function rpc(request,file){
         if(readOnly&&!['list','search','read'].includes(request.op))throw new Error(t('readOnly'));
         const headers={'Content-Type':'application/json'};
         if(workspace.current)headers['X-Workspace-Key']=workspace.current;
         else if(request.op!=='list')throw new Error(t('workspace'));
-        const response=await fetch(new URL('api/workspace-file-manager',document.baseURI),{method:'POST',headers,credentials:'same-origin',body:JSON.stringify({sessionId,request}),signal:controller.current.signal});
+        if(file){
+          headers['Content-Type']='application/octet-stream';
+          headers['X-Upload-Meta']=encodeURIComponent(JSON.stringify({sessionId,path:request.path,name:file.name}));
+        }
+        const response=await fetch(new URL('api/workspace-file-manager',document.baseURI),{method:'POST',headers,credentials:'same-origin',body:file??JSON.stringify({sessionId,request}),signal:controller.current.signal});
         const result=await response.json().catch(()=>({}));
-        if(response.status===409)setNeedsReconnect(true);
-        if(!response.ok)throw new Error(result.error||`${response.status} ${response.statusText}`);
+        if(file&&response.status===409&&result.code==='EEXIST')return {skipped:true};
+        if(response.status===409&&result.code!=='EEXIST')setNeedsReconnect(true);
+        if(!response.ok)throw Object.assign(new Error(result.error||`${response.status} ${response.statusText}`),{status:response.status});
         const key=response.headers.get('X-Workspace-Key');
         if(!key||(workspace.current&&workspace.current!==key))throw new Error(t('workspace'));
         workspace.current=key;setReadOnly(response.headers.get('X-Workspace-Read-Only')==='1');return result;
@@ -253,6 +283,7 @@ window.__ModuleLoader__.load({
       }
       async function load(next=dir,queryTerm=term,hidden=showHidden,preserve=false){
         const result=await rpc(queryTerm?{op:'search',path:next,query:queryTerm,showHidden:hidden}:{op:'list',path:next,showHidden:hidden});
+        setLocation(result.root&&result.separator?{root:result.root,separator:result.separator}:null);
         setEntries(result.entries);setLimited(!!result.truncated);setReady(true);setDir(next);setTerm(queryTerm);setShowHidden(hidden);
         if(!preserve){select(null);setQuery(queryTerm);}
       }
@@ -264,7 +295,7 @@ window.__ModuleLoader__.load({
       useEffect(()=>{
         const ctrl=new AbortController();controller.current=ctrl;
         queueMicrotask(()=>{if(!ctrl.signal.aborted&&!needsReconnect)run(()=>load(dir,term,showHidden,true));});
-        return ()=>ctrl.abort();
+        return ()=>{ctrl.abort();clearTimeout(copyTimer.current);};
       },[]);
       useEffect(()=>{if(form){input.current?.focus();input.current?.select?.();}},[form]);
       useEffect(()=>{if(menu)(menuEl.current?.querySelector('button:not(:disabled)')??menuEl.current)?.focus();},[menu]);
@@ -316,6 +347,46 @@ window.__ModuleLoader__.load({
         run(()=>mutate({op,path,to}));
       }
       function stage(op,entry){setClip({op,path:entry.path});setError('');setNote('');setMenu(null);}
+      function copyPath(entry){
+        const value=absolutePath(location,entry?entry.path:dir);
+        run(async()=>{
+          if(!await writeClipboard(value)){window.prompt(t('manualCopy'),value);return;}
+          if(controller.current.signal.aborted)return;
+          setNote(t('copied'));
+          if(!entry){
+            setCopied(true);clearTimeout(copyTimer.current);
+            copyTimer.current=setTimeout(()=>setCopied(false),1500);
+          }
+        });
+      }
+      function uploadFiles(event){
+        const files=Array.from(event.target.files);
+        event.target.value='';
+        if(!files.length||readOnly||!ready||needsReconnect)return;
+        run(async()=>{
+          let uploaded=0,skipped=0;
+          const errors=[];
+          try{
+            for(const [i,file] of files.entries()){
+              setProgress(`${t('uploading')} ${i+1}/${files.length} · ${file.name}`);
+              try{
+                if(file.size>100*1024*1024){errors.push(`${file.name} · ${t('tooLarge')}`);continue;}
+                const result=await rpc({op:'upload',path:dir},file);
+                if(result.skipped)skipped++;else uploaded++;
+              }catch(err){
+                if(err.name==='AbortError')throw err;
+                errors.push(`${file.name} · ${err.message}`);
+                if(!err.status||[401,403,409].includes(err.status))break;
+              }
+            }
+          }finally{setProgress('');}
+          const remaining=files.length-uploaded-skipped-errors.length;
+          setNote(`${t('uploaded')} ${uploaded}/${files.length}`+(skipped?` · ${t('skipped')} ${skipped}`:'')+(remaining?` · ${t('interrupted')} ${remaining}`:''));
+          if(errors.length)setError(`${t('failedUploads')} ${errors.length} · ${errors.slice(0,3).join(' / ')}`);
+          if(uploaded)try{await load(dir,term,showHidden,true);}
+          catch(err){setReady(false);setEntries([]);setError(previous=>[previous,t('refreshFailed'),err.message].filter(Boolean).join(' '));}
+        });
+      }
       function showMenu(event,entry=null,scope='entry'){
         event.preventDefault();event.stopPropagation();
         if(busy||form||!ready||needsReconnect)return;
@@ -323,14 +394,14 @@ window.__ModuleLoader__.load({
         const context=event.type==='contextmenu';
         const left=(context?event.clientX:anchor.left)-bounds.left;
         const top=(context?event.clientY:anchor.bottom)-bounds.top;
-        const height=scope==='entry'?272:scope==='toolbar'?140:108;
+        const height=scope==='entry'?280:scope==='toolbar'?176:144;
         setMenu({entry,scope,trigger:event.currentTarget,left:Math.max(4,Math.min(left,bounds.width-168)),top:Math.max(4,Math.min(top,bounds.height-height))});
         if(entry)select(entry.path);
         if(scope==='background')select(null);
       }
       function button(key,action,opts={}){
         const {graphic,only,disabled,active,allowBusy,...extra}=opts;
-        const writeAction=['mkdir','create','save','paste','pasteInto','cut','copy','duplicate','rename','delete'].includes(key);
+        const writeAction=['upload','mkdir','create','save','paste','pasteInto','cut','copy','duplicate','rename','delete'].includes(key);
         return h('button',{type:'button',title:t(key),'aria-label':t(key),disabled:!!((busy&&!allowBusy)||disabled||(writeAction&&readOnly)),className:`${only?'square':''} ${active?'active':''}`,onClick:action,...extra},graphic&&icon(graphic),!only&&t(key));
       }
       function resetClickGuard(e){
@@ -413,6 +484,7 @@ window.__ModuleLoader__.load({
         return h(React.Fragment,null,
           button('create',()=>ask('create')),
           button('mkdir',()=>ask('mkdir')),
+          button('upload',()=>{setMenu(null);picker.current.click();}),
           menu.scope==='toolbar'&&button('copy',()=>stage('copy',selectedEntry),{disabled:!selectedEntry}),
           button('paste',()=>transfer(clip.op,clip.path,dir),{disabled:!clip}));
       }
@@ -422,6 +494,7 @@ window.__ModuleLoader__.load({
         ghost&&h('div',{className:'drag-ghost','aria-hidden':true,style:{left:ghost.left,top:ghost.top}},drop!==null?`${t('moveHere')} · ${base(drop)||t('root')}`:ghost.name),
         h('style',null,css),h('header',{className:'top'},icon('folder',22),h('h2',null,t('manager')),readOnly&&h('small',null,t('readOnly')),needsReconnect&&button('reconnect',reconnect)),
         !doc&&h(React.Fragment,null,
+          h('input',{ref:picker,type:'file',hidden:true,multiple:true,onChange:uploadFiles,disabled:readOnly||busy||!ready||needsReconnect}),
           h('div',{className:'bar'},h('form',{className:'search',onSubmit:e=>{e.preventDefault();if(!busy&&!form)run(()=>load(dir,query.trim()));}},h('button',{type:'submit',className:'square',title:t('search'),'aria-label':t('search'),disabled:busy||!!form},icon('search',16)),h('input',{type:'search',placeholder:t('search'),'aria-label':t('search'),value:query,disabled:busy||!!form,onChange:e=>setQuery(e.target.value)}),
             (query||term)&&button('clear',()=>run(()=>load(dir,'')),{graphic:'close',only:true,disabled:!!form})),
             button('actions',e=>showMenu(e,null,'toolbar'),{disabled:!ready||!!form||needsReconnect||readOnly,'aria-expanded':menu?.scope==='toolbar'}),button('refresh',()=>run(()=>load()),{graphic:'refresh',only:true,disabled:!!form}),
@@ -431,13 +504,19 @@ window.__ModuleLoader__.load({
             h('div',{className:'actions'},button('cancel',()=>{setForm(null);setError('');},{ref:form.kind==='delete'?input:undefined}),h('button',{type:'submit',disabled:busy,className:form.kind==='delete'?'danger':'active'},t(form.kind)))),
           h('div',{className:`viewport ${grid?'grid':''}`,'aria-busy':busy,tabIndex:-1,onContextMenu:e=>showMenu(e,null,'background')},!grid&&entries.length>0&&h('div',{className:'columns'},h('span',null,t('name')),h('span',null,t('size')),h('span',{className:'date'},t('modified'))),dir&&directoryLink(parent(dir),'..',true),...entries.map(row),!entries.length&&h('div',{className:'empty'},t(busy?'busy':!ready?'failed':term?'none':'empty'))),
           h('div',{className:'pathbar'},h('span',{className:'count'},`${entries.length} ${t('items')}`),
-            h('nav',{'aria-label':t('root')},directoryLink('',t('root')),...dir.split('/').filter(Boolean).map((part,i,parts)=>h(React.Fragment,{key:i},'/',directoryLink(parts.slice(0,i+1).join('/'),part))))),
-          menu&&h('div',{className:'menu',ref:menuEl,tabIndex:-1,style:{left:menu.left,top:menu.top},onMouseDown:e=>{if(e.button===0)e.preventDefault();},onBlur:e=>{if(e.relatedTarget&&!e.currentTarget.contains(e.relatedTarget))setMenu(null);}},item?h(React.Fragment,null,button('open',()=>{setMenu(null);open(item);}),button('cut',()=>stage('move',item)),button('copy',()=>stage('copy',item)),item.type==='directory'&&button('pasteInto',()=>transfer(clip.op,clip.path,item.path),{disabled:!clip}),button('duplicate',()=>run(()=>mutate({op:'duplicate',path:item.path}))),button('rename',()=>ask('rename',item)),button('delete',()=>ask('delete',item),{className:'danger'})):directoryActions())),
+            h('nav',{'aria-label':t('root')},directoryLink('',t('root')),...dir.split('/').filter(Boolean).map((part,i,parts)=>h(React.Fragment,{key:i},'/',directoryLink(parts.slice(0,i+1).join('/'),part)))),
+            button('copyCurrent',()=>copyPath(null),{graphic:copied?'check':'copyPath',only:true,disabled:!ready||!location||needsReconnect||!!form})),
+          menu&&h('div',{className:'menu',ref:menuEl,tabIndex:-1,style:{left:menu.left,top:menu.top},onMouseDown:e=>{if(e.button===0)e.preventDefault();},onBlur:e=>{if(e.relatedTarget&&!e.currentTarget.contains(e.relatedTarget))setMenu(null);}},item?h(React.Fragment,null,
+            button('open',()=>{setMenu(null);open(item);}),button('cut',()=>stage('move',item)),button('copy',()=>stage('copy',item)),
+            item.type==='directory'&&button('pasteInto',()=>transfer(clip.op,clip.path,item.path),{disabled:!clip}),
+            button('duplicate',()=>run(()=>mutate({op:'duplicate',path:item.path}))),
+            button('copyPath',()=>copyPath(item),{disabled:!location}),
+            button('rename',()=>ask('rename',item)),button('delete',()=>ask('delete',item),{className:'danger'})):directoryActions())),
         doc&&h(React.Fragment,null,h('div',{className:'bar'},button('back',back,{graphic:'back',only:true}),h('strong',{className:'grow ell',title:doc.path},doc.path),dirty&&h('small',null,t('dirty')),doc.kind==='text'?h(React.Fragment,null,
             h('button',{type:'button',role:'switch','aria-checked':wordWrap,className:'hidden-toggle',onClick:()=>setWordWrap(current=>!current)},h('span',{className:'switch-track','aria-hidden':true}),t('wordWrap')),
             button('save',save,{disabled:!dirty,className:'active'})):button(fit?'zoom':'fit',()=>setFit(!fit))),
           doc.kind==='text'?h(HighlightEditor,{key:doc.path,value:text,path:doc.path,wordWrap,readOnly:busy||readOnly,onChange:next=>{setText(next);setNote('');}}):h('div',{className:'preview'},h('img',{alt:doc.path,src:doc.dataUrl,className:fit?'fit':''}))),
-        error&&h('div',{className:'error',role:'alert'},error),(busy||note||(!doc&&(clip||limited)))&&h('footer',{'aria-live':'polite'},busy?t('busy'):note,!doc&&limited&&h('span',null,t('limited')),!doc&&clip&&h('span',{className:'clip ell',title:clip.path},`${t(clip.op==='move'?'cut':'copy')} · ${clip.path}`)));
+        error&&h('div',{className:'error',role:'alert'},error),(busy||note||(!doc&&(clip||limited)))&&h('footer',{'aria-live':'polite'},busy?(progress||t('busy')):note,!doc&&limited&&h('span',null,t('limited')),!doc&&clip&&h('span',{className:'clip ell',title:clip.path},`${t(clip.op==='move'?'cut':'copy')} · ${clip.path}`)));
     }
     return {inject:['slots','locale','sessions'],apply(ctx){
       const ns='workspaceFileManager';
