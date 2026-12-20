@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: '@local/workspace-file-manager',
+  id: '@sqmxhd/dsh-workspace-file-manager',
   factory(require) {
     const React = require('react');
     const {createElement:h,useState,useEffect,useRef} = React;
@@ -456,7 +456,7 @@ window.__ModuleLoader__.load({
       ctx.slots.inject(slot,()=>ctx.slots.register({name:slot,id:'workspace-file-manager',order:5,locale:ns,label:()=>t('tab'),inject:memoryFor},Entry));
 
       ctx.inject(['sidebarRightTabs'], side => {
-        const id = '@local/workspace-file-manager';
+        const id = '@sqmxhd/dsh-workspace-file-manager';
         const seat = 'sidebar.right.pane.tab';
         const title = () => t('manager');
         side.effect(() => side.sidebarRightTabs.register({

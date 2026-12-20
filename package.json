@@ -1,10 +1,10 @@
 {
-  "name": "@local/workspace-file-manager",
+  "name": "@sqmxhd/dsh-workspace-file-manager",
   "version": "1.1.1",
-  "private": true,
   "repository": {"type": "git", "url": "git+https://github.com/sqmxhd/dsh-workspace-file-manager.git"},
   "homepage": "https://github.com/sqmxhd/dsh-workspace-file-manager#readme",
   "bugs": {"url": "https://github.com/sqmxhd/dsh-workspace-file-manager/issues"},
+  "publishConfig": {"access": "public"},
   "type": "module",
   "description": "Browse, edit and organize files in the current session workspace.",
   "exports": {".": "./index.js", "./client": "./client.js", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg"},

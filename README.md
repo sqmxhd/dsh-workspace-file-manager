@@ -13,6 +13,6 @@
 
 ## 安装与测试
 
-适配 DSH 0.2.2-rc.5。通过 DSH 插件管理器添加本地目录，选择本项目目录。安装后刷新对话页面。
+适配 DSH 0.2.2-rc.5。通过 npm 安装 `dsh plugin --profile web add @sqmxhd/dsh-workspace-file-manager@latest`。安装后刷新对话页面。
 
 在项目目录中执行 `node --test` 运行回归测试。
