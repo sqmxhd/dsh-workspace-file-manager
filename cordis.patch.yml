@@ -1,0 +1,3 @@
+- insert:
+    - id: workspace-file-manager
+      name: '@local/workspace-file-manager'
