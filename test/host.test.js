@@ -103,6 +103,40 @@ test('owner route and agent tool share workspace state and respect stale views',
     mode = 'danger-full-access'
     assert.deepEqual(await readdir(join(root, 'docs')), [])
   })
+  await t.test('download preserves bytes and names, including search results and read-only sessions', async () => {
+    assert.ok(!tool.parameters.properties.op.enum.includes('download'))
+    const name = "文件 #'100%.bin"
+    const bytes = Buffer.alloc(4 * 1024 * 1024 + 3, 0xff)
+    bytes[0] = 0
+    assert.equal((await upload(name, bytes)).status, 200)
+    const { entries } = await (await post({op:'search', path:'', query:name}, key)).json()
+    const request = {op:'download', path:entries[0].path}
+    assert.equal((await post(request)).status, 409)
+    assert.equal((await post(request, 'stale')).status, 409)
+    mode = 'read-only'
+    try {
+      const response = await post(request, key)
+      assert.equal(response.status, 200)
+      assert.equal(response.headers.get('content-type'), 'application/octet-stream')
+      assert.equal(response.headers.get('content-length'), String(bytes.length))
+      assert.equal(response.headers.get('content-disposition'), `attachment; filename*=UTF-8''${encodeURIComponent(name).replace("'", '%27')}`)
+      assert.equal(response.headers.get('x-workspace-read-only'), '1')
+      assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes)
+      const empty = await post({op:'download', path:'empty'}, key)
+      assert.equal(empty.status, 200)
+      assert.equal((await empty.arrayBuffer()).byteLength, 0)
+      for (const path of ['docs', '../outside', '/absolute', '', 'docs/../empty']) {
+        assert.equal((await post({op:'download', path}, key)).status, 400)
+      }
+      if (process.platform !== 'win32') {
+        await symlink(request.path, join(root, 'file-link'))
+        for (const path of ['file-link', `linked/${name}`]) {
+          assert.notEqual((await post({op:'download', path}, key)).status, 200)
+        }
+      }
+    } finally { mode = 'danger-full-access' }
+    await tool.execute({op:'delete', path:request.path}, {agent})
+  })
   await t.test('stream limits and interrupted uploads leave no temporary files', async () => {
     const limit = 100 * 1024 * 1024
     assert.equal((await upload('big', 'x', 'docs', {'Content-Length':String(limit + 1)})).status, 413)

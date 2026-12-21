@@ -70,14 +70,39 @@ async function browse(root, rel, query, showHidden) {
   return {path:rel, entries, truncated}
 }
 
-async function withFile(target, fn) {
+async function openFile(target) {
   if (!(await fs.lstat(target)).isFile()) fail('仅支持普通文件')
   const file = await fs.open(target, C.O_RDONLY | (C.O_NOFOLLOW || 0) | (C.O_NONBLOCK || 0))
   try {
     const stat = await file.stat()
     if (!stat.isFile()) fail('仅支持普通文件')
-    return await fn(file, stat)
-  } finally { await file.close() }
+    return {file, stat}
+  } catch (error) {
+    await file.close()
+    throw error
+  }
+}
+
+async function withFile(target, fn) {
+  const {file, stat} = await openFile(target)
+  try { return await fn(file, stat) } finally { await file.close() }
+}
+
+async function download(target, signal) {
+  const {file, stat} = await openFile(target)
+  try {
+    signal?.throwIfAborted()
+    if (stat.size === 0) {
+      await file.close()
+      return {body: null, size: 0}
+    }
+    // Stream the validated descriptor, without reopening by name or holding the workspace queue.
+    const stream = file.createReadStream({autoClose: true, end: stat.size - 1, signal})
+    return {body: Readable.toWeb(stream), size: stat.size}
+  } catch (error) {
+    await file.close()
+    throw error
+  }
 }
 
 async function readBytes(target) {
@@ -243,6 +268,7 @@ async function run(root, req) {
   }
   return withParent(root, rel, async (target, dir) => {
     switch (op) {
+      case 'download': return download(target, req.signal)
       case 'read': {
         const bytes = await readBytes(target)
         const mime = imageType(bytes)

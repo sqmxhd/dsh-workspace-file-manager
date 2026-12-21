@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { sep } from 'node:path'
+import { basename, sep } from 'node:path'
 import fsOps from './fs-ops.cjs'
 
 export const inject = ['connection', 'workingDirectory', 'sessionController', 'sandboxPolicy', 'tools']
@@ -34,9 +34,10 @@ export function apply(ctx) {
     const root = await ctx.workingDirectory.ensure(agent, signal)
     const key = createHash('sha256').update(JSON.stringify([agent.id, root])).digest('hex')
     const expectedKey = http?.headers.get('X-Workspace-Key')
+    const download = http && input.op === 'download'
     if (http && (expectedKey || !reads.has(input.op)) && expectedKey !== key) throw failure('工作目录已切换。请重新打开文件管理器。', 409)
     const { mode } = ctx.sandboxPolicy.resolve({ session: agent.session })
-    if (!reads.has(input.op) && mode === 'read-only') throw failure('当前会话为只读模式。', 403)
+    if (!download && !reads.has(input.op) && mode === 'read-only') throw failure('当前会话为只读模式。', 403)
     if (!http && mode !== 'danger-full-access') throw failure('请在当前权限模式下使用 DSH 自带的文件工具。', 403)
     signal?.throwIfAborted()
     return { root, key, readOnly: mode === 'read-only' }
@@ -62,6 +63,18 @@ export function apply(ctx) {
       if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 200 || /[\\/\x00-\x1f]/.test(sessionId)) throw failure('无效的会话。', 400)
       const result = await ctx.sessionController.resolveAgent(sessionId)
       if (!result.agent) throw failure(result.error?.message || '会话不可用。', 404)
+      if (input?.op === 'download') {
+        const { root, key, readOnly } = await checkAccess(result.agent, input, request.signal, request)
+        if (typeof input.path !== 'string') throw failure('需要文件路径。', 400)
+        const name = encodeURIComponent(basename(input.path)).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16))
+        const { body, size } = await fsOps.operate(root, { op: 'download', path: input.path, signal: request.signal })
+        return new Response(body, { headers: {
+          'Content-Type': 'application/octet-stream', 'Content-Length': String(size),
+          'Content-Disposition': `attachment; filename*=UTF-8''${name}`,
+          'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+          'X-Workspace-Key': key, 'X-Workspace-Read-Only': readOnly ? '1' : '0'
+        } })
+      }
       const { value, key, readOnly } = await run(result.agent, input, { signal: request.signal, http: request })
       return reply(value, 200, { 'X-Workspace-Key': key, 'X-Workspace-Read-Only': readOnly ? '1' : '0' })
     } catch (error) {

@@ -19,6 +19,7 @@ window.__ModuleLoader__.load({
     function fileSize(n){return n<1024?`${n} B`:n<1048576?`${(n/1024).toFixed(1)} KB`:`${(n/1048576).toFixed(1)} MB`;}
     const panelLabels={wordWrap:['自动换行','Word wrap'],parentFolder:['返回上一级','Go to parent folder'],moveHere:['松开以移入','Release to move into folder'],actions:['文件操作','File actions'],tab:['文件','Files'],showHidden:['显示隐藏文件','Show hidden files'],reconnect:['重新打开工作区','Reopen workspace']};
     Object.assign(panelLabels,{
+      download:['下载','Download'],downloadFailed:['文件下载失败，请刷新后重试','Download failed. Refresh and try again.'],
       upload:['上传','Upload'],uploading:['正在上传','Uploading'],uploaded:['已上传','Uploaded'],interrupted:['上传中断，未尝试','Interrupted, not started'],
       skipped:['重名跳过','Skipped existing'],tooLarge:['文件超过 100 MiB','File exceeds 100 MiB'],failedUploads:['上传失败','Failed uploads'],
       copyPath:['复制路径','Copy path'],copyCurrent:['复制当前路径','Copy current path'],
@@ -258,7 +259,7 @@ window.__ModuleLoader__.load({
       React.useLayoutEffect(()=>{Object.assign(memory,{workspace:workspace.current,dir,query,term,entries,ready,limited,readOnly,showHidden,needsReconnect,selected,clip,grid,doc,text,fit,wordWrap});});
       const dirty=doc?.kind==='text'&&text!==doc.text;
       async function rpc(request,file){
-        if(readOnly&&!['list','search','read'].includes(request.op))throw new Error(t('readOnly'));
+        if(readOnly&&!['list','search','read','download'].includes(request.op))throw new Error(t('readOnly'));
         const headers={'Content-Type':'application/json'};
         if(workspace.current)headers['X-Workspace-Key']=workspace.current;
         else if(request.op!=='list')throw new Error(t('workspace'));
@@ -267,13 +268,27 @@ window.__ModuleLoader__.load({
           headers['X-Upload-Meta']=encodeURIComponent(JSON.stringify({sessionId,path:request.path,name:file.name}));
         }
         const response=await fetch(new URL('api/workspace-file-manager',document.baseURI),{method:'POST',headers,credentials:'same-origin',body:file??JSON.stringify({sessionId,request}),signal:controller.current.signal});
-        const result=await response.json().catch(()=>({}));
+        const binary=request.op==='download'&&response.ok;
+        const result=binary?response:await response.json().catch(()=>({}));
         if(file&&response.status===409&&result.code==='EEXIST')return {skipped:true};
         if(response.status===409&&result.code!=='EEXIST')setNeedsReconnect(true);
         if(!response.ok)throw Object.assign(new Error(result.error||`${response.status} ${response.statusText}`),{status:response.status});
         const key=response.headers.get('X-Workspace-Key');
         if(!key||(workspace.current&&workspace.current!==key))throw new Error(t('workspace'));
         workspace.current=key;setReadOnly(response.headers.get('X-Workspace-Read-Only')==='1');return result;
+      }
+      async function download(entry){
+        if(entry.type!=='file')return;
+        const response=await rpc({op:'download',path:entry.path});
+        if(response.headers.get('content-type')?.split(';')[0]!=='application/octet-stream')throw new Error(t('downloadFailed'));
+        const blob=await response.blob();
+        const length=response.headers.get('content-length');
+        if(length!==null&&blob.size!==Number(length))throw new Error(t('downloadFailed'));
+        const link=document.createElement('a');
+        link.download=entry.name;
+        link.href=URL.createObjectURL(blob);
+        try{document.body.appendChild(link);link.click();}
+        finally{link.remove();setTimeout(()=>URL.revokeObjectURL(link.href),60000);}
       }
       async function run(fn){
         if(lock.current)return;
@@ -507,7 +522,9 @@ window.__ModuleLoader__.load({
             h('nav',{'aria-label':t('root')},directoryLink('',t('root')),...dir.split('/').filter(Boolean).map((part,i,parts)=>h(React.Fragment,{key:i},'/',directoryLink(parts.slice(0,i+1).join('/'),part)))),
             button('copyCurrent',()=>copyPath(null),{graphic:copied?'check':'copyPath',only:true,disabled:!ready||!location||needsReconnect||!!form})),
           menu&&h('div',{className:'menu',ref:menuEl,tabIndex:-1,style:{left:menu.left,top:menu.top},onMouseDown:e=>{if(e.button===0)e.preventDefault();},onBlur:e=>{if(e.relatedTarget&&!e.currentTarget.contains(e.relatedTarget))setMenu(null);}},item?h(React.Fragment,null,
-            button('open',()=>{setMenu(null);open(item);}),button('cut',()=>stage('move',item)),button('copy',()=>stage('copy',item)),
+            button('open',()=>{setMenu(null);open(item);}),
+            item.type==='file'&&button('download',()=>run(()=>download(item))),
+            button('cut',()=>stage('move',item)),button('copy',()=>stage('copy',item)),
             item.type==='directory'&&button('pasteInto',()=>transfer(clip.op,clip.path,item.path),{disabled:!clip}),
             button('duplicate',()=>run(()=>mutate({op:'duplicate',path:item.path}))),
             button('copyPath',()=>copyPath(item),{disabled:!location}),
