@@ -1,6 +1,6 @@
 {
   "name": "@sqmxhd/dsh-workspace-file-manager",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "repository": {"type": "git", "url": "git+https://github.com/sqmxhd/dsh-workspace-file-manager.git"},
   "homepage": "https://github.com/sqmxhd/dsh-workspace-file-manager#readme",
   "bugs": {"url": "https://github.com/sqmxhd/dsh-workspace-file-manager/issues"},
